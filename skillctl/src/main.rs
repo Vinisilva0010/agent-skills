@@ -1,7 +1,8 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -17,18 +18,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Cria o arquivo .skillctl.yaml no projeto de destino
+    Init {
+        /// Diretorio raiz do projeto onde o .skillctl.yaml sera criado
+        #[arg(long, default_value = ".")]
+        dest: PathBuf,
+        /// Sobrescreve .skillctl.yaml caso ja exista
+        #[arg(long)]
+        force: bool,
+    },
     /// Lista todas as skills registradas no manifest.yaml
     List,
     /// Valida o manifest.yaml e o frontmatter YAML de cada SKILL.md
     Validate,
-    /// Sincroniza as skills validadas para os diretórios de cada agente no destino
+    /// Sincroniza as skills resolvidas pelas 3 camadas para os diretorios de cada agente
     Sync {
-        /// Diretório raiz do projeto onde as pastas dos agentes serão criadas
+        /// Diretorio raiz do projeto onde as pastas dos agentes serao criadas
         #[arg(long, default_value = ".")]
         dest: PathBuf,
         /// Apenas exibe o que seria copiado, sem gravar arquivos
         #[arg(long)]
         dry_run: bool,
+        /// Ignora as camadas e sincroniza todas as skills do manifest.yaml
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -53,12 +66,32 @@ struct SkillFrontmatter {
     description: String,
 }
 
+#[derive(Deserialize, Default)]
+struct LayerConfig {
+    #[serde(default)]
+    skills: Vec<String>,
+}
+
 fn load_manifest(path: &Path) -> Result<Manifest> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("nao foi possivel ler o manifesto em {}", path.display()))?;
     let manifest: Manifest = serde_yaml::from_str(&raw)
         .with_context(|| format!("YAML invalido em {}", path.display()))?;
     Ok(manifest)
+}
+
+fn load_layer_if_exists(path: &Path) -> Result<Option<LayerConfig>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("nao foi possivel ler camada em {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(Some(LayerConfig::default()));
+    }
+    let cfg: LayerConfig = serde_yaml::from_str(&raw)
+        .with_context(|| format!("YAML invalido na camada {}", path.display()))?;
+    Ok(Some(cfg))
 }
 
 fn extract_frontmatter(content: &str) -> Result<&str> {
@@ -130,6 +163,32 @@ fn copy_dir_safe(src: &Path, dst: &Path) -> Result<usize> {
     }
 
     Ok(copied)
+}
+
+fn cmd_init(dest: &Path, force: bool) -> Result<()> {
+    fs::create_dir_all(dest)
+        .with_context(|| format!("nao foi possivel criar diretorio {}", dest.display()))?;
+
+    let config_path = dest.join(".skillctl.yaml");
+    if config_path.exists() && !force {
+        bail!(
+            "{} ja existe. Use --force para sobrescrever.",
+            config_path.display()
+        );
+    }
+
+    let template = "\
+# Configuracao de skills do repositorio (camada 2 - aditiva)
+# Skills always-on sao incluidas automaticamente pelo skillctl.
+# Adicione abaixo nomes extras de skills (core ou domain) presentes no manifest.yaml:
+skills: []
+";
+
+    fs::write(&config_path, template)
+        .with_context(|| format!("nao foi possivel gravar {}", config_path.display()))?;
+
+    println!("Criado: {}", config_path.display());
+    Ok(())
 }
 
 fn cmd_list(manifest: &Manifest) {
@@ -208,14 +267,73 @@ fn cmd_validate(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
-fn cmd_sync(manifest: &Manifest, dest: &Path, dry_run: bool) -> Result<()> {
+fn resolve_skills<'a>(
+    manifest: &'a Manifest,
+    dest: &Path,
+    all: bool,
+) -> Result<Vec<&'a SkillEntry>> {
+    if all {
+        return Ok(manifest.skills.iter().collect());
+    }
+
+    let known: BTreeMap<&str, &SkillEntry> = manifest
+        .skills
+        .iter()
+        .map(|s| (s.name.as_str(), s))
+        .collect();
+
+    let mut selected = BTreeSet::<String>::new();
+
+    for skill in &manifest.skills {
+        if skill.tier == "always-on" {
+            selected.insert(skill.name.clone());
+        }
+    }
+
+    let mut layer_paths: Vec<(&str, PathBuf)> = Vec::new();
+    if let Some(home) = env::var_os("HOME") {
+        layer_paths.push((
+            "global",
+            PathBuf::from(home).join(".config/skillctl/config.yaml"),
+        ));
+    }
+    layer_paths.push(("repo", dest.join(".skillctl.yaml")));
+    layer_paths.push(("local", dest.join(".skillctl.local.yaml")));
+
+    for (layer_name, path) in layer_paths {
+        if let Some(cfg) = load_layer_if_exists(&path)? {
+            for skill_name in cfg.skills {
+                if !known.contains_key(skill_name.as_str()) {
+                    bail!(
+                        "skill '{}' configurada na camada {} ({}) nao existe no manifest.yaml",
+                        skill_name,
+                        layer_name,
+                        path.display()
+                    );
+                }
+                selected.insert(skill_name);
+            }
+        }
+    }
+
+    let resolved = manifest
+        .skills
+        .iter()
+        .filter(|s| selected.contains(&s.name))
+        .collect();
+
+    Ok(resolved)
+}
+
+fn cmd_sync(manifest: &Manifest, dest: &Path, dry_run: bool, all: bool) -> Result<()> {
     cmd_validate(manifest)?;
+    let selected_skills = resolve_skills(manifest, dest, all)?;
 
     let mut total_files = 0usize;
 
     for (target_name, target_rel) in &manifest.targets {
         let target_base = dest.join(target_rel);
-        for skill in &manifest.skills {
+        for skill in &selected_skills {
             let skill_dst = target_base.join(&skill.name);
             if dry_run {
                 println!(
@@ -239,10 +357,14 @@ fn cmd_sync(manifest: &Manifest, dest: &Path, dry_run: bool) -> Result<()> {
     }
 
     if dry_run {
-        println!("Dry-run concluido. Nenhum arquivo foi gravado.");
+        println!(
+            "Dry-run concluido ({} skill(s) selecionadas). Nenhum arquivo foi gravado.",
+            selected_skills.len()
+        );
     } else {
         println!(
-            "Sync concluido: {} arquivo(s) copiados para {}.",
+            "Sync concluido: {} skill(s), {} arquivo(s) copiados para {}.",
+            selected_skills.len(),
             total_files,
             dest.display()
         );
@@ -253,12 +375,21 @@ fn cmd_sync(manifest: &Manifest, dest: &Path, dry_run: bool) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let manifest = load_manifest(&cli.manifest)?;
 
     match cli.command {
-        Commands::List => cmd_list(&manifest),
-        Commands::Validate => cmd_validate(&manifest)?,
-        Commands::Sync { dest, dry_run } => cmd_sync(&manifest, &dest, dry_run)?,
+        Commands::Init { dest, force } => cmd_init(&dest, force)?,
+        Commands::List => {
+            let manifest = load_manifest(&cli.manifest)?;
+            cmd_list(&manifest);
+        }
+        Commands::Validate => {
+            let manifest = load_manifest(&cli.manifest)?;
+            cmd_validate(&manifest)?;
+        }
+        Commands::Sync { dest, dry_run, all } => {
+            let manifest = load_manifest(&cli.manifest)?;
+            cmd_sync(&manifest, &dest, dry_run, all)?;
+        }
     }
 
     Ok(())
