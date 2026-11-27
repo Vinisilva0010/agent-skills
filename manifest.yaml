@@ -9,3 +9,19 @@ skills:
     tier: always-on
     path: skills/always-on/safe-shell-commands
     owner: Vinisilva0010
+  - name: git-safe-workflow
+    tier: always-on
+    path: skills/always-on/git-safe-workflow
+    owner: Vinisilva0010
+  - name: rust-code-review
+    tier: core
+    path: skills/core/rust-code-review
+    owner: Vinisilva0010
+  - name: postgres-query-audit
+    tier: core
+    path: skills/core/postgres-query-audit
+    owner: Vinisilva0010
+  - name: solana-anchor-audit
+    tier: domain
+    path: skills/domain/solana-anchor-audit
+    owner: Vinisilva0010
