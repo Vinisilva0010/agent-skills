@@ -1,0 +1,11 @@
+version: 1
+
+targets:
+  claude: ".claude/skills"
+  agents: ".agents/skills"
+
+skills:
+  - name: safe-shell-commands
+    tier: always-on
+    path: skills/always-on/safe-shell-commands
+    owner: Vinisilva0010
