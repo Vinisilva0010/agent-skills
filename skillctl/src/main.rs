@@ -6,6 +6,8 @@ use std::env;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+const MAX_DESCRIPTION_TOKENS: usize = 150;
+
 #[derive(Parser)]
 #[command(name = "skillctl", about = "Gerencia e sincroniza agent skills")]
 struct Cli {
@@ -29,7 +31,7 @@ enum Commands {
     },
     /// Lista todas as skills registradas no manifest.yaml
     List,
-    /// Valida o manifest.yaml e o frontmatter YAML de cada SKILL.md
+    /// Valida o manifest.yaml e aplica o linter estrutural em cada SKILL.md
     Validate,
     /// Sincroniza as skills resolvidas pelas 3 camadas para os diretorios de cada agente
     Sync {
@@ -94,17 +96,85 @@ fn load_layer_if_exists(path: &Path) -> Result<Option<LayerConfig>> {
     Ok(Some(cfg))
 }
 
-fn extract_frontmatter(content: &str) -> Result<&str> {
+fn extract_frontmatter_and_body(content: &str) -> Result<(&str, &str)> {
     let rest = content
         .strip_prefix("---\n")
         .or_else(|| content.strip_prefix("---\r\n"))
         .context("SKILL.md precisa comecar com frontmatter YAML ('---')")?;
 
     if let Some(idx) = rest.find("\n---") {
-        Ok(&rest[..idx])
+        let fm = &rest[..idx];
+        let after = &rest[idx + 4..];
+        let body = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after);
+        Ok((fm, body))
     } else {
         bail!("SKILL.md nao possui fechamento '---' no frontmatter YAML");
     }
+}
+
+fn estimate_tokens(text: &str) -> usize {
+    text.trim().chars().count().div_ceil(4)
+}
+
+fn lint_skill_content(expected_name: &str, content: &str, location: &str) -> Result<()> {
+    let (fm_raw, body) = extract_frontmatter_and_body(content)
+        .with_context(|| format!("frontmatter invalido em {}", location))?;
+    let fm: SkillFrontmatter = serde_yaml::from_str(fm_raw)
+        .with_context(|| format!("YAML invalido no frontmatter de {}", location))?;
+
+    if fm.name != expected_name {
+        bail!(
+            "divergencia de nome em {}: manifest tem '{}', SKILL.md tem '{}'",
+            location,
+            expected_name,
+            fm.name
+        );
+    }
+
+    let desc = fm.description.trim();
+    if desc.is_empty() {
+        bail!("description vazia em {}", location);
+    }
+
+    let approx_tokens = estimate_tokens(desc);
+    if approx_tokens > MAX_DESCRIPTION_TOKENS {
+        bail!(
+            "description muito longa em {}: ~{} tokens (limite: {})",
+            location,
+            approx_tokens,
+            MAX_DESCRIPTION_TOKENS
+        );
+    }
+
+    let has_numbered_step = body
+        .lines()
+        .any(|line| line.trim_start().starts_with("1. "));
+    if !has_numbered_step {
+        bail!(
+            "ausencia de passos numerados (ex: '1. ...') em {}",
+            location
+        );
+    }
+
+    let has_error_section = body.lines().any(|line| {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("## ") {
+            return false;
+        }
+        let lower = trimmed.to_lowercase();
+        lower.contains("erro") || lower.contains("error")
+    });
+    if !has_error_section {
+        bail!(
+            "ausencia de secao de tratamento de erro ('## Tratamento de erro' ou '## Error handling') em {}",
+            location
+        );
+    }
+
+    Ok(())
 }
 
 fn ensure_safe_rel_path(path: &Path, label: &str) -> Result<()> {
@@ -217,9 +287,14 @@ fn cmd_validate(manifest: &Manifest) -> Result<()> {
     }
 
     let valid_tiers = ["always-on", "core", "domain"];
+    let mut seen_names = BTreeSet::<&str>::new();
 
     for skill in &manifest.skills {
         ensure_safe_name(&skill.name)?;
+        if !seen_names.insert(skill.name.as_str()) {
+            bail!("skill duplicada no manifest.yaml: '{}'", skill.name);
+        }
+
         ensure_safe_rel_path(&skill.path, &format!("path da skill '{}'", skill.name))?;
 
         if !valid_tiers.contains(&skill.tier.as_str()) {
@@ -241,22 +316,8 @@ fn cmd_validate(manifest: &Manifest) -> Result<()> {
 
         let content = fs::read_to_string(&skill_md)
             .with_context(|| format!("erro ao ler {}", skill_md.display()))?;
-        let fm_raw = extract_frontmatter(&content)
-            .with_context(|| format!("frontmatter invalido em {}", skill_md.display()))?;
-        let fm: SkillFrontmatter = serde_yaml::from_str(fm_raw)
-            .with_context(|| format!("YAML invalido no frontmatter de {}", skill_md.display()))?;
-
-        if fm.name != skill.name {
-            bail!(
-                "divergencia de nome em {}: manifest tem '{}', SKILL.md tem '{}'",
-                skill_md.display(),
-                skill.name,
-                fm.name
-            );
-        }
-        if fm.description.trim().is_empty() {
-            bail!("description vazia em {}", skill_md.display());
-        }
+        let location = skill_md.display().to_string();
+        lint_skill_content(&skill.name, &content, &location)?;
     }
 
     println!(
@@ -393,4 +454,75 @@ fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_skill() {
+        let doc = "\
+---
+name: sample-skill
+description: Executa revisao de codigo. Use ao revisar PRs.
+---
+
+# Sample Skill
+
+1. Verifique o diff.
+
+## Tratamento de erro
+
+- Informe a falha.
+";
+        assert!(lint_skill_content("sample-skill", doc, "test").is_ok());
+    }
+
+    #[test]
+    fn rejects_description_over_token_limit() {
+        let long_desc = "a".repeat(601);
+        let doc = format!(
+            "---\nname: sample-skill\ndescription: {}\n---\n\n1. Passo.\n\n## Tratamento de erro\n- Erro.\n",
+            long_desc
+        );
+        let err = lint_skill_content("sample-skill", &doc, "test").unwrap_err();
+        assert!(err.to_string().contains("description muito longa"));
+    }
+
+    #[test]
+    fn rejects_missing_numbered_steps() {
+        let doc = "\
+---
+name: sample-skill
+description: Descricao curta.
+---
+
+# Sample Skill
+
+- Item sem numero.
+
+## Tratamento de erro
+
+- Erro.
+";
+        let err = lint_skill_content("sample-skill", doc, "test").unwrap_err();
+        assert!(err.to_string().contains("passos numerados"));
+    }
+
+    #[test]
+    fn rejects_missing_error_section() {
+        let doc = "\
+---
+name: sample-skill
+description: Descricao curta.
+---
+
+# Sample Skill
+
+1. Execute a verificacao.
+";
+        let err = lint_skill_content("sample-skill", doc, "test").unwrap_err();
+        assert!(err.to_string().contains("tratamento de erro"));
+    }
 }
