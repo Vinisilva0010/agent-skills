@@ -262,7 +262,7 @@ skills: []
 }
 
 fn cmd_list(manifest: &Manifest) {
-    println!("{:<25} {:<12} {:<18} {}", "NAME", "TIER", "OWNER", "PATH");
+    println!("{:<25} {:<12} {:<18} PATH", "NAME", "TIER", "OWNER");
     for skill in &manifest.skills {
         println!(
             "{:<25} {:<12} {:<18} {}",
