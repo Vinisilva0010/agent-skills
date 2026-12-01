@@ -1,6 +1,6 @@
 ---
 name: safe-shell-commands
-description: Garante que comandos de terminal sejam seguros, verificaveis e sem efeitos destrutivos ocultos. Use antes de sugerir ou executar comandos shell.
+description: Garante seguranca ao rodar comandos de terminal e shell em arquivos, pastas, permissoes ou servidor sem efeitos destrutivos ocultos. Use antes de sugerir ou executar comandos shell.
 ---
 
 # Safe Shell Commands

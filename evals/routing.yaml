@@ -1,0 +1,35 @@
+cases:
+  - prompt: "Preciso rodar um comando rm -rf no servidor para limpar arquivos antigos, como fazer com seguranca?"
+    expected_skill: safe-shell-commands
+  - prompt: "Me passa um comando shell para alterar permissoes de pastas no Linux sem quebrar o sistema"
+    expected_skill: safe-shell-commands
+  - prompt: "Antes de executar esse script no terminal, verifica se tem efeito destrutivo oculto"
+    expected_skill: safe-shell-commands
+
+  - prompt: "Como faco o commit dessas alteracoes e o push para a branch main no git?"
+    expected_skill: git-safe-workflow
+  - prompt: "Meu git push foi rejeitado por divergencia no remoto, devo usar force?"
+    expected_skill: git-safe-workflow
+  - prompt: "Revisa meu diff e monta uma mensagem de commit padronizada em ingles"
+    expected_skill: git-safe-workflow
+
+  - prompt: "Revisa esse PR em Rust e veja se tem unwrap ou panic evitavel em producao"
+    expected_skill: rust-code-review
+  - prompt: "Tem um bloco unsafe nessa funcao Rust, pode auditar a seguranca de memoria?"
+    expected_skill: rust-code-review
+  - prompt: "Avalia esse modulo Rust para ver se os erros de I/O estao bem propagados com Result"
+    expected_skill: rust-code-review
+
+  - prompt: "Audita essa migration PostgreSQL para ver se o ALTER TABLE vai causar lock longo"
+    expected_skill: postgres-query-audit
+  - prompt: "Essa query SQL de UPDATE no Postgres pode dar sequential scan ou perda de dados?"
+    expected_skill: postgres-query-audit
+  - prompt: "Revisa os indices e o plano de execucao dessa consulta SQL no PostgreSQL"
+    expected_skill: postgres-query-audit
+
+  - prompt: "Audita esse smart contract Solana em Anchor para checar validacao de Signer e owner"
+    expected_skill: solana-anchor-audit
+  - prompt: "Verifica se essa PDA no programa Solana valida seeds e bump canonico corretamente"
+    expected_skill: solana-anchor-audit
+  - prompt: "Revisa os calculos de saldo nesse contrato Rust Anchor para evitar overflow aritmetico e falha de CPI"
+    expected_skill: solana-anchor-audit

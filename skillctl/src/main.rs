@@ -45,6 +45,12 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Avalia o roteamento de prompts contra as descricoes das skills
+    EvalRouting {
+        /// Caminho do dataset YAML com os casos de roteamento
+        #[arg(long, default_value = "evals/routing.yaml")]
+        dataset: PathBuf,
+    },
 }
 
 #[derive(Deserialize)]
@@ -63,6 +69,7 @@ struct SkillEntry {
 }
 
 #[derive(Deserialize)]
+#[derive(Debug)]
 struct SkillFrontmatter {
     name: String,
     description: String,
@@ -72,6 +79,23 @@ struct SkillFrontmatter {
 struct LayerConfig {
     #[serde(default)]
     skills: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct RoutingSuite {
+    cases: Vec<RoutingCase>,
+}
+
+#[derive(Deserialize)]
+struct RoutingCase {
+    prompt: String,
+    expected_skill: String,
+}
+
+struct SkillIndex {
+    name: String,
+    name_tokens: BTreeSet<String>,
+    desc_tokens: BTreeSet<String>,
 }
 
 fn load_manifest(path: &Path) -> Result<Manifest> {
@@ -119,7 +143,62 @@ fn estimate_tokens(text: &str) -> usize {
     text.trim().chars().count().div_ceil(4)
 }
 
-fn lint_skill_content(expected_name: &str, content: &str, location: &str) -> Result<()> {
+fn tokenize(text: &str) -> BTreeSet<String> {
+    const STOPWORDS: &[&str] = &[
+        "para", "com", "sem", "que", "uma", "uns", "das", "dos", "nos", "nas", "por", "essa",
+        "esse", "este", "esta", "como", "tem", "ver", "nao", "pode", "fazer", "quando", "antes",
+        "use", "mais", "seus", "suas", "seu", "sua", "pelo", "pela", "sobre", "entre", "nesse",
+        "nessa", "meu", "minha", "preciso", "devo", "vai",
+    ];
+
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.len() >= 3)
+        .filter(|w| !STOPWORDS.contains(w))
+        .map(|w| {
+            if w.len() > 4 {
+                w.strip_suffix('s').unwrap_or(w).to_string()
+            } else {
+                w.to_string()
+            }
+        })
+        .collect()
+}
+
+fn score_skill(prompt_tokens: &BTreeSet<String>, skill: &SkillIndex) -> usize {
+    let mut score = 0usize;
+    for token in prompt_tokens {
+        if skill.name_tokens.contains(token) {
+            score += 3;
+        }
+        if skill.desc_tokens.contains(token) {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn pick_best_skill<'a>(prompt: &str, index: &'a [SkillIndex]) -> Option<(&'a str, usize, bool)> {
+    let prompt_tokens = tokenize(prompt);
+    let mut best_name: Option<&str> = None;
+    let mut best_score = 0usize;
+    let mut tied = false;
+
+    for skill in index {
+        let score = score_skill(&prompt_tokens, skill);
+        if score > best_score {
+            best_score = score;
+            best_name = Some(skill.name.as_str());
+            tied = false;
+        } else if score == best_score && score > 0 {
+            tied = true;
+        }
+    }
+
+    best_name.map(|name| (name, best_score, tied))
+}
+
+fn lint_skill_content(expected_name: &str, content: &str, location: &str) -> Result<SkillFrontmatter> {
     let (fm_raw, body) = extract_frontmatter_and_body(content)
         .with_context(|| format!("frontmatter invalido em {}", location))?;
     let fm: SkillFrontmatter = serde_yaml::from_str(fm_raw)
@@ -174,7 +253,7 @@ fn lint_skill_content(expected_name: &str, content: &str, location: &str) -> Res
         );
     }
 
-    Ok(())
+    Ok(fm)
 }
 
 fn ensure_safe_rel_path(path: &Path, label: &str) -> Result<()> {
@@ -328,6 +407,95 @@ fn cmd_validate(manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+fn cmd_eval_routing(manifest: &Manifest, dataset_path: &Path) -> Result<()> {
+    cmd_validate(manifest)?;
+
+    let raw_suite = fs::read_to_string(dataset_path)
+        .with_context(|| format!("nao foi possivel ler dataset em {}", dataset_path.display()))?;
+    let suite: RoutingSuite = serde_yaml::from_str(&raw_suite)
+        .with_context(|| format!("YAML invalido em {}", dataset_path.display()))?;
+
+    if suite.cases.is_empty() {
+        bail!("dataset de roteamento vazio em {}", dataset_path.display());
+    }
+
+    let mut index = Vec::with_capacity(manifest.skills.len());
+    for skill in &manifest.skills {
+        let skill_md = skill.path.join("SKILL.md");
+        let content = fs::read_to_string(&skill_md)
+            .with_context(|| format!("erro ao ler {}", skill_md.display()))?;
+        let fm = lint_skill_content(&skill.name, &content, &skill_md.display().to_string())?;
+        index.push(SkillIndex {
+            name: fm.name.clone(),
+            name_tokens: tokenize(&fm.name),
+            desc_tokens: tokenize(&fm.description),
+        });
+    }
+
+    let mut passed = 0usize;
+    let mut failures = Vec::new();
+
+    for (i, case) in suite.cases.iter().enumerate() {
+        match pick_best_skill(&case.prompt, &index) {
+            Some((predicted, score, false)) if predicted == case.expected_skill => {
+                passed += 1;
+                println!(
+                    "[PASS] #{:02} -> {} (score={})",
+                    i + 1,
+                    predicted,
+                    score
+                );
+            }
+            Some((predicted, score, true)) => {
+                failures.push(format!(
+                    "caso #{:02}: empate de score ({}) envolvendo '{}' (esperado: '{}') | prompt: {}",
+                    i + 1,
+                    score,
+                    predicted,
+                    case.expected_skill,
+                    case.prompt
+                ));
+            }
+            Some((predicted, score, false)) => {
+                failures.push(format!(
+                    "caso #{:02}: esperado '{}', selecionado '{}' (score={}) | prompt: {}",
+                    i + 1,
+                    case.expected_skill,
+                    predicted,
+                    score,
+                    case.prompt
+                ));
+            }
+            None => {
+                failures.push(format!(
+                    "caso #{:02}: nenhuma skill pontuou (esperado: '{}') | prompt: {}",
+                    i + 1,
+                    case.expected_skill,
+                    case.prompt
+                ));
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        for f in &failures {
+            eprintln!("[FAIL] {}", f);
+        }
+        bail!(
+            "eval-routing falhou: {}/{} casos aprovados.",
+            passed,
+            suite.cases.len()
+        );
+    }
+
+    println!(
+        "OK: eval-routing aprovado ({}/{} casos sem colisao).",
+        passed,
+        suite.cases.len()
+    );
+    Ok(())
+}
+
 fn resolve_skills<'a>(
     manifest: &'a Manifest,
     dest: &Path,
@@ -451,6 +619,10 @@ fn main() -> Result<()> {
             let manifest = load_manifest(&cli.manifest)?;
             cmd_sync(&manifest, &dest, dry_run, all)?;
         }
+        Commands::EvalRouting { dataset } => {
+            let manifest = load_manifest(&cli.manifest)?;
+            cmd_eval_routing(&manifest, &dataset)?;
+        }
     }
 
     Ok(())
@@ -524,5 +696,23 @@ description: Descricao curta.
 ";
         let err = lint_skill_content("sample-skill", doc, "test").unwrap_err();
         assert!(err.to_string().contains("tratamento de erro"));
+    }
+
+    #[test]
+    fn routes_prompt_to_expected_skill() {
+        let index = vec![
+            SkillIndex {
+                name: "rust-code-review".to_string(),
+                name_tokens: tokenize("rust-code-review"),
+                desc_tokens: tokenize("Revisa codigo Rust buscando unwrap e panic"),
+            },
+            SkillIndex {
+                name: "postgres-query-audit".to_string(),
+                name_tokens: tokenize("postgres-query-audit"),
+                desc_tokens: tokenize("Audita queries SQL e migrations PostgreSQL"),
+            },
+        ];
+        let result = pick_best_skill("Audita essa migration PostgreSQL", &index);
+        assert_eq!(result, Some(("postgres-query-audit", 3, false)));
     }
 }
